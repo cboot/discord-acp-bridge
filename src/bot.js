@@ -121,6 +121,7 @@ export function createBotRuntime() {
         const suppressed = s.renderer.endSuppress();
         s.needsLoad = false;
         applySessionMeta(s, res);
+        log(`[session] reanudada ${s.acpSessionId} en thread ${s.threadId}`);
         await s.renderer.system(
           `↩️ sesión reanudada (\`${short(s.acpSessionId)}\`, ${suppressed} updates de historial omitidos)`,
         );
@@ -138,6 +139,7 @@ export function createBotRuntime() {
     s.needsLoad = false;
     applySessionMeta(s, res);
     persistFile();
+    log(`[session] nueva ${res.sessionId} en thread ${s.threadId} (cwd=${s.cwd})`);
     await s.renderer.system(
       `⚡ sesión \`${short(res.sessionId)}\` · cwd \`${s.cwd}\`${s.modeId ? ` · mode \`${s.modeId}\`` : ''}`,
     );
@@ -186,7 +188,9 @@ export function createBotRuntime() {
     s.renderer.turnActive = true;
     try {
       const sessionId = await ensureAcpSession(s);
+      log(`[prompt] ${s.threadId} -> ${sessionId} (${blocks.length} bloques)`);
       const res = await agent.prompt(sessionId, blocks);
+      log(`[prompt] ${sessionId} fin: ${res?.stopReason}`);
       await s.renderer.endTurn(res?.stopReason);
     } catch (e) {
       const msg = e?.message || String(e);
@@ -476,8 +480,13 @@ export function createBotRuntime() {
     return ButtonStyle.Secondary;
   }
 
-  function describeToolCall(tc) {
-    const lines = [`🔐 **Devin solicita permiso**`, '', `\`${tc?.kind || 'tool'}\` — ${clip(tc?.title || '(sin título)', 200)}`];
+  function describeToolCall(tc, sess) {
+    // session/request_permission puede llegar con toolCall escueto; completamos
+    // con la info que ya llegó por session/update (tool_call/tool_call_update).
+    const known = sess?.renderer.toolCalls.get(tc?.toolCallId);
+    const kind = tc?.kind || known?.kind || 'tool';
+    const title = tc?.title || known?.title || '(sin título)';
+    const lines = [`🔐 **Devin solicita permiso**`, '', `\`${kind}\` — ${clip(title, 200)}`];
     const locs = (tc?.locations || []).map((l) => l?.path).filter(Boolean);
     if (locs.length) lines.push('', `📁 ${locs.slice(0, 3).map((p) => `\`${clip(p, 120)}\``).join(', ')}`);
     const raw = tc?.rawInput;
@@ -498,7 +507,7 @@ export function createBotRuntime() {
         sessionId: params.sessionId,
         threadId: sess.threadId,
         options: params.options || [],
-        baseContent: describeToolCall(params.toolCall),
+        baseContent: describeToolCall(params.toolCall, sess),
         msg: null,
         settled: false,
         timer: null,

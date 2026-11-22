@@ -1,7 +1,21 @@
 // Punto de entrada: arranca el agente `devin acp` y el bot de Discord.
+import net from 'node:net';
 import { config } from './config.js';
 import { DevinAgent } from './devin-agent.js';
 import { createBotRuntime } from './bot.js';
+
+// Guardia de instancia unica: si otro bot ya escucha este puerto, salimos.
+// Evita el escenario de dos bots gemelos procesando los mismos mensajes.
+const LOCK_PORT = 39171;
+const lock = net.createServer();
+lock.on('error', (e) => {
+  if (e.code === 'EADDRINUSE') {
+    console.error(`[devin-discord] ya hay otra instancia corriendo (puerto ${LOCK_PORT} ocupado) — saliendo`);
+    process.exit(1);
+  }
+  throw e;
+});
+lock.listen(LOCK_PORT, '127.0.0.1');
 
 const runtime = createBotRuntime();
 

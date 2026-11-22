@@ -11,8 +11,17 @@ npm install
 npm start          # o doble clic en devin-discord.bat
 ```
 
-Requiere `.env` (ver `.env.example`): `DISCORD_BOT_TOKEN` (el mismo del bot
-OpenClaw / approval-gateway del VPS), `ALLOWED_USER_IDS` (Discord IDs).
+Requiere `.env` (ver `.env.example`): `DISCORD_BOT_TOKEN` (bot dedicado
+`Devin-Local-AI`, NO el de OpenClaw), `ALLOWED_USER_IDS` (Discord IDs).
+
+## Notas de operación
+
+- **Instancia única**: `index.js` reserva el puerto local 39171; una segunda
+  instancia aborta. Nunca ejecutar dos `node src/index.js` a la vez — dos bots
+  comparten el token de Discord y procesan cada mensaje por duplicado.
+- Al depurar procesos: matar SOLO `node.exe` con `src/index.js`; los
+  `devin.exe acp` pueden ser esta misma sesión u otras del usuario — no tocarlos.
+- Credenciales fuente del bot: `C:\Users\Carlos\keys\discord\devin-local-ai.env`
 
 ## Arquitectura
 
