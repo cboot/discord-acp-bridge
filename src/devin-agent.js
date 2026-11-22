@@ -86,6 +86,11 @@ export class DevinAgent {
     return conn.newSession({ cwd, mcpServers: [] });
   }
 
+  async listSessions(cursor) {
+    const conn = await this.ensure();
+    return conn.unstable_listSessions(cursor ? { cursor } : {});
+  }
+
   async loadSession(sessionId, cwd) {
     const conn = await this.ensure();
     return conn.loadSession({ sessionId, cwd, mcpServers: [] });

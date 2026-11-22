@@ -241,7 +241,7 @@ export function createBotRuntime() {
 
   // ---------- comandos ----------
 
-  const NEEDS_SESSION = new Set(['new', 'cancel', 'cwd', 'mode', 'model']);
+  const NEEDS_SESSION = new Set(['new', 'cancel', 'cwd', 'mode', 'model', 'resume']);
 
   async function handleCommand(msg, sess) {
     const argv = msg.content.trim().split(/\s+/);
@@ -250,6 +250,7 @@ export function createBotRuntime() {
 
     if (cmd === 'help') return replyHelp(msg);
     if (cmd === 'status') return cmdStatus(msg, sess);
+    if (cmd === 'sessions') return cmdSessions(msg, args[0]);
     if (!NEEDS_SESSION.has(cmd)) return msg.reply('Comando desconocido — `!help`').catch(() => {});
     if (!sess) return msg.reply('Este comando solo funciona dentro de un hilo de sesión.').catch(() => {});
     if (sess.busy && cmd !== 'cancel') {
@@ -267,6 +268,8 @@ export function createBotRuntime() {
         return cmdMode(msg, sess, args[0]);
       case 'model':
         return cmdModel(msg, sess, args[0]);
+      case 'resume':
+        return cmdResume(msg, sess, args[0]);
     }
   }
 
@@ -280,6 +283,8 @@ export function createBotRuntime() {
         '`!cwd <ruta>` — cambia el directorio de trabajo (reinicia la sesión)',
         '`!mode` / `!mode <id>` — ver o cambiar el modo del agente',
         '`!model` / `!model <id>` — ver o cambiar el modelo',
+        '`!sessions [n]` — listar sesiones pasadas del agente',
+        '`!resume <id>` — cargar una sesión pasada en este hilo',
         '',
         'Cada mensaje nuevo en el canal lobby crea un **hilo = sesión Devin** independiente. `!help` también funciona aquí.',
       ].join('\n'),
@@ -391,6 +396,75 @@ export function createBotRuntime() {
       await msg.reply(`🧠 modelo → \`${arg}\``).catch(() => {});
     } catch (e) {
       await msg.reply(`Error: ${e.message}`).catch(() => {});
+    }
+  }
+
+  // ---------- sesiones pasadas ----------
+
+  async function listAllSessions(max = 100) {
+    const out = [];
+    let cursor;
+    do {
+      const res = await agent.listSessions(cursor);
+      out.push(...(res?.sessions || []));
+      cursor = res?.nextCursor || null;
+    } while (cursor && out.length < max);
+    return out.slice(0, max);
+  }
+
+  async function cmdSessions(msg, arg) {
+    const n = Math.min(Math.max(parseInt(arg, 10) || 15, 1), 50);
+    try {
+      const all = await listAllSessions(100);
+      const active = new Set([...sessions.values()].map((s) => s.acpSessionId).filter(Boolean));
+      const lines = all.slice(0, n).map((s) => {
+        const pin = active.has(s.sessionId) ? '📌 ' : '   ';
+        const title = clip(s.title || path.basename(s.cwd || ''), 40);
+        const when = s.updatedAt ? s.updatedAt.slice(0, 16).replace('T', ' ') : '';
+        return `${pin}\`${s.sessionId}\` ${title} — ${when}`;
+      });
+      await msg.reply(
+        `**Sesiones del agente** (${Math.min(n, all.length)} de ${all.length}${all.length >= 100 ? '+' : ''})\n${lines.join('\n') || '(ninguna)'}\n\n\`!resume <id>\` dentro de un hilo carga la sesión aquí.`,
+      ).catch(() => {});
+    } catch (e) {
+      await msg.reply(`Error listando sesiones: ${e.message}`).catch(() => {});
+    }
+  }
+
+  async function resumeSession(sess, sessionId, cwd) {
+    // Igual que el camino needsLoad de ensureAcpSession, pero sin fallback a newSession.
+    sess.renderer.beginSuppress();
+    try {
+      const res = await agent.loadSession(sessionId, cwd);
+      const suppressed = sess.renderer.endSuppress();
+      sess.acpSessionId = sessionId;
+      sess.cwd = cwd;
+      sess.needsLoad = false;
+      applySessionMeta(sess, res);
+      persistFile();
+      await sess.renderer.system(
+        `↩️ sesión \`${short(sessionId)}\` cargada (${suppressed} updates de historial omitidos)`,
+      );
+      return true;
+    } catch (e) {
+      sess.renderer.endSuppress();
+      throw e;
+    }
+  }
+
+  async function cmdResume(msg, sess, arg) {
+    if (!arg) return msg.reply('Uso: `!resume <sessionId>` — mira `!sessions` para los ids.').catch(() => {});
+    try {
+      const all = await listAllSessions(200);
+      const info = all.find((s) => s.sessionId === arg || s.sessionId.startsWith(arg));
+      if (!info) return msg.reply(`No encontré ninguna sesión que empiece por \`${arg}\`.`).catch(() => {});
+      if (info.sessionId === sess.acpSessionId && !sess.needsLoad) {
+        return msg.reply('Este hilo ya está en esa sesión.').catch(() => {});
+      }
+      await resumeSession(sess, info.sessionId, info.cwd || sess.cwd);
+      await msg.reply(`↩️ sesión \`${info.sessionId}\` cargada en este hilo (cwd: \`${info.cwd || sess.cwd}\`).`).catch(() => {});
+    } catch (e) {
+      await msg.reply(`Error cargando sesión: ${e.message}`).catch(() => {});
     }
   }
 
