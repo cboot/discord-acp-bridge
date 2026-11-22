@@ -596,6 +596,21 @@ export function createBotRuntime() {
   // ---------- eventos del agente / Discord ----------
 
   function onAgentUpdate(params) {
+    if (process.env.DEVIN_DEBUG === '1' && params?.update) {
+      try {
+        const u = params.update;
+        const entry = {
+          ts: new Date().toISOString(),
+          sessionId: params.sessionId,
+          kind: u.sessionUpdate,
+          len: u.content?.text?.length ?? u.title?.length ?? null,
+        };
+        fs.appendFileSync(
+          path.join(config.dataDir, 'acp-debug.log'),
+          JSON.stringify(entry) + '\n',
+        );
+      } catch {}
+    }
     const sess = findSessionByAcp(params?.sessionId);
     sess?.renderer.onUpdate(params?.update);
   }

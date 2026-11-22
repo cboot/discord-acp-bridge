@@ -1,6 +1,9 @@
 // Renderiza las session/update de ACP en un hilo de Discord:
 // - texto del agente en un mensaje "vivo" que se edita (chunking a 1900 chars)
 // - actividad de tools/plan/modo en un mensaje de estado editado in-place
+//
+// INVARIANTE: nunca se descarta texto del agente. `pendingText`/`curSeg` solo
+// se consumen tras una escritura confirmada en Discord; los fallos reintentan.
 import { config } from './config.js';
 
 const MAX_MSG = 1900;
@@ -30,17 +33,26 @@ function clip(s, n) {
   s = String(s ?? '');
   return s.length > n ? s.slice(0, n - 1) + '…' : s;
 }
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
 
 export class ThreadRenderer {
   constructor(channel) {
     this.channel = channel;
-    this.pendingText = '';
-    this.curSeg = '';
-    this.liveMsg = null;
+
+    // ---- pipeline de texto del agente ----
+    this.pendingText = '';   // chunks recibidos, aun no volcados a curSeg
+    this.curSeg = '';        // backlog confirmado por recibir (nunca se borra)
+    this.liveContent = '';   // contenido que DEBE tener el mensaje vivo (<=1900)
+    this.liveMsg = null;     // mensaje Discord del segmento actual
+    this.liveLen = 0;        // longitud confirmada de liveContent
     this.flushTimer = null;
     this.flushing = false;
     this.flushAgain = false;
+    this.sendFailCount = 0;
 
+    // ---- mensaje de estado (actividad) ----
     this.statusMsg = null;
     this.statusTimer = null;
     this.statusFlushing = false;
@@ -129,10 +141,11 @@ export class ThreadRenderer {
 
   scheduleFlush() {
     if (this.flushTimer) return;
+    const delay = this.sendFailCount > 0 ? Math.min(1500 * this.sendFailCount, 10000) : config.editIntervalMs;
     this.flushTimer = setTimeout(() => {
       this.flushTimer = null;
       void this.flush();
-    }, config.editIntervalMs);
+    }, delay);
   }
 
   async flush() {
@@ -151,49 +164,59 @@ export class ThreadRenderer {
     }
   }
 
+  // Vuelca pendingText -> curSeg y drena curSeg a Discord en mensajes <=MAX_MSG.
+  // curSeg solo decrece tras escritura confirmada; si Discord falla, se reintenta.
   async #flushOnce() {
-    let text = this.pendingText;
-    this.pendingText = '';
-    if (!text && !this.curSeg) return;
+    if (this.pendingText) {
+      this.curSeg += this.pendingText;
+      this.pendingText = '';
+    }
 
-    while (text) {
-      const room = MAX_MSG - this.curSeg.length;
-      if (room <= 0) {
-        this.curSeg = '';
-        this.liveMsg = null; // el mensaje anterior queda congelado
+    while (this.curSeg.length > 0) {
+      // Si el mensaje vivo está lleno, lo sellamos y abrimos otro.
+      if (this.liveLen >= MAX_MSG) {
+        this.liveMsg = null;
+        this.liveContent = '';
+        this.liveLen = 0;
         continue;
       }
-      let take = text.slice(0, room);
-      // cortar en el último salto de línea si queda razonablemente cerca del límite
-      if (take.length === room && text.length > room) {
+      const room = MAX_MSG - this.liveLen;
+      let take = this.curSeg.slice(0, room);
+      // Preferir cortar en el último salto de línea si queda cerca del límite.
+      if (take.length === room && this.curSeg.length > room) {
         const nl = take.lastIndexOf('\n');
         if (nl > room * 0.6) take = take.slice(0, nl + 1);
       }
-      this.curSeg += take;
-      text = text.slice(take.length);
-      if (this.curSeg.length >= MAX_MSG) {
-        await this.#upsertLive();
-        this.curSeg = '';
-        this.liveMsg = null;
-      }
+      if (!take) take = this.curSeg.slice(0, 1); // paranoia: take vacío
+
+      // Añadir `take` al contenido vivo y confirmar en Discord.
+      const newContent = this.liveContent + take;
+      const ok = await this.#writeLive(newContent);
+      if (!ok) break; // reintento programado; curSeg/pendiente intactos
+      this.curSeg = this.curSeg.slice(take.length);
+      this.liveContent = newContent;
+      this.liveLen = newContent.length;
     }
-    if (this.curSeg) await this.#upsertLive();
   }
 
-  async #upsertLive() {
-    const content = this.curSeg;
-    if (!content) return;
+  // Escribe liveContent en Discord: edita el mensaje vivo o crea uno nuevo.
+  // Devuelve false sin tocar el backlog si falla (se reintentará).
+  async #writeLive(content) {
     try {
       if (this.liveMsg) {
         if ((this.liveMsg.content || '') !== content) await this.liveMsg.edit(content);
       } else {
         this.liveMsg = await this.channel.send(content);
       }
+      this.sendFailCount = 0;
+      return true;
     } catch (e) {
-      console.error('[renderer] error enviando/edited texto:', e.message);
+      this.sendFailCount++;
+      console.error(`[renderer] error Discord (${this.sendFailCount}x): ${e.message}`);
+      // Si el edit falla el mensaje puede estar viejo/inalcanzable: la próxima
+      // escritura lo recrea con el contenido completo (nada se pierde).
       this.liveMsg = null;
-      this.curSeg = '';
-      this.pendingText = '';
+      return false;
     }
   }
 
@@ -267,6 +290,10 @@ export class ThreadRenderer {
 
   async endTurn(stopReason) {
     this.turnActive = false;
+    // Gracia para recoger chunks tardíos del agente antes del flush final:
+    // session/update no lleva id de turno y llegar después del prompt() es
+    // posible; sin esto se colarían en el buffer del siguiente turno.
+    await sleep(400);
     if (this.flushTimer) {
       clearTimeout(this.flushTimer);
       this.flushTimer = null;
