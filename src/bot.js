@@ -160,9 +160,20 @@ export function createBotRuntime() {
       if (att.size > 20 * 1024 * 1024) continue;
       const isImage = att.contentType?.startsWith('image/') && imageBlocks.length < config.maxImages;
       try {
-        const buf = Buffer.from(await att.fetch());
+        const res = await fetch(att.url);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const buf = Buffer.from(await res.arrayBuffer());
+        const name = String(att.name || '');
+        const isText =
+          att.contentType?.startsWith('text/') ||
+          /\.(txt|md|markdown|log|csv|json|ya?ml|ini|cfg|env|js|ts|py|php|html?|css|sh|bat)$/i.test(name);
         if (isImage) {
           imageBlocks.push({ type: 'image', data: buf.toString('base64'), mimeType: att.contentType });
+        } else if (isText && buf.length < 200 * 1024) {
+          // Adjuntos de texto (p.ej. mensaje largo convertido a .txt por Discord):
+          // ir directo al prompt en vez de obligar al agente a leer el fichero.
+          const body = buf.toString('utf8').slice(0, 100 * 1024);
+          textParts.push(`[contenido de ${name}]:\n${body}`);
         } else if (saved < 5) {
           fs.mkdirSync(inboxDir, { recursive: true });
           const safe = String(att.name || 'file').replace(/[^\w.\- ()\[\]]/g, '_');
