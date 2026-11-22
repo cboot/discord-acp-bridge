@@ -186,6 +186,7 @@ export function createBotRuntime() {
   async function runPrompt(s, blocks) {
     s.busy = true;
     s.renderer.turnActive = true;
+    s.renderer.sealSegment();
     try {
       const sessionId = await ensureAcpSession(s);
       log(`[prompt] ${s.threadId} -> ${sessionId} (${blocks.length} bloques)`);

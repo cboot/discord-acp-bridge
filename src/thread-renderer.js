@@ -307,6 +307,17 @@ export class ThreadRenderer {
     }
   }
 
+  // Cierra el segmento de texto actual: la próxima respuesta del agente
+  // empieza en un mensaje nuevo en vez de rellenar el hueco del anterior
+  // (liveContent/liveMsg sobreviven entre turnos y llegan a 1900 chars,
+  // lo que hacía que el principio de cada respuesta quedara "escondido"
+  // dentro del mensaje del turno previo).
+  sealSegment() {
+    this.liveMsg = null;
+    this.liveContent = '';
+    this.liveLen = 0;
+  }
+
   beginSuppress() {
     this.suppressDepth++;
     this.suppressedCount = 0;
