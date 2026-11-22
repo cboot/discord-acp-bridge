@@ -1,0 +1,14 @@
+{
+  "name": "devin-discord",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Bot de Discord que envuelve `devin acp`: un hilo = una sesion de Devin",
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "^0.13.1",
+    "discord.js": "14.28.0"
+  }
+}
