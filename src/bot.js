@@ -118,7 +118,7 @@ export function createBotRuntime() {
       s.renderer.beginSuppress();
       try {
         const res = await agent.loadSession(s.acpSessionId, s.cwd);
-        const suppressed = s.renderer.endSuppress();
+        const suppressed = await s.renderer.endSuppressWhenQuiet();
         s.needsLoad = false;
         applySessionMeta(s, res);
         log(`[session] reanudada ${s.acpSessionId} en thread ${s.threadId}`);
@@ -440,7 +440,7 @@ export function createBotRuntime() {
     sess.renderer.beginSuppress();
     try {
       const res = await agent.loadSession(sessionId, cwd);
-      const suppressed = sess.renderer.endSuppress();
+      const suppressed = await sess.renderer.endSuppressWhenQuiet();
       sess.acpSessionId = sessionId;
       sess.cwd = cwd;
       sess.needsLoad = false;
@@ -596,7 +596,7 @@ export function createBotRuntime() {
   // ---------- eventos del agente / Discord ----------
 
   function onAgentUpdate(params) {
-    if (process.env.DEVIN_DEBUG === '1' && params?.update) {
+    if (params?.update) {
       try {
         const u = params.update;
         const entry = {
@@ -604,6 +604,12 @@ export function createBotRuntime() {
           sessionId: params.sessionId,
           kind: u.sessionUpdate,
           len: u.content?.text?.length ?? u.title?.length ?? null,
+          preview:
+            u.content?.text != null
+              ? String(u.content.text).slice(0, 40)
+              : u.title != null
+                ? String(u.title).slice(0, 40)
+                : undefined,
         };
         fs.appendFileSync(
           path.join(config.dataDir, 'acp-debug.log'),

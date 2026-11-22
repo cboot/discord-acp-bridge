@@ -66,6 +66,7 @@ export class ThreadRenderer {
 
     this.suppressDepth = 0;
     this.suppressedCount = 0;
+    this.suppressLastActivity = 0;
   }
 
   // ---- updates entrantes ----
@@ -73,6 +74,7 @@ export class ThreadRenderer {
   onUpdate(update) {
     if (this.suppressDepth > 0) {
       this.suppressedCount++;
+      this.suppressLastActivity = Date.now();
       return;
     }
     switch (update?.sessionUpdate) {
@@ -308,10 +310,25 @@ export class ThreadRenderer {
   beginSuppress() {
     this.suppressDepth++;
     this.suppressedCount = 0;
+    this.suppressLastActivity = Date.now();
   }
 
   endSuppress() {
     this.suppressDepth = Math.max(0, this.suppressDepth - 1);
     return this.suppressedCount;
+  }
+
+  // session/load re-emite el historial de forma ASÍNCRONA: las notificaciones
+  // pueden seguir llegando después de que loadSession resuelva. Esperar a que
+  // dejen de llegar updates (periodo de silencio) antes de reactivar el render,
+  // si no el historial filtrado se mezcla con la respuesta nueva.
+  async endSuppressWhenQuiet(quietMs = 500, timeoutMs = 5000) {
+    if (this.suppressDepth === 0) return this.suppressedCount;
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (Date.now() - this.suppressLastActivity >= quietMs) break;
+      await sleep(50);
+    }
+    return this.endSuppress();
   }
 }
