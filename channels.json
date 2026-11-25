@@ -1,3 +1,5 @@
 [
-  { "name": "devin", "id": "1574185616697200840", "cwd": "C:\\Desarrollo\\virtual-workspace" }
+  { "name": "devin",        "cwd": "C:\\Desarrollo\\" },
+  { "name": "devin-raspipc",  "cwd": "C:\\Desarrollo\\virtual-workspace" },
+  { "name": "devin-unity",    "cwd": "C:\\Desarrollo\\hugoscastle" }
 ]
