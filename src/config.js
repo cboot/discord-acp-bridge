@@ -29,14 +29,43 @@ function csv(name) {
 
 const allowedUserIds = [...new Set([...csv('ALLOWED_USER_IDS'), ...csv('DISCORD_APPROVER_IDS')])];
 
+const defaultCwd = opt('DEVIN_CWD', 'C:\\Desarrollo\\virtual-workspace');
+
+// Canales vigilados: channels.json (raíz del proyecto) tiene prioridad;
+// si no existe, se usa un único canal desde DEVIN_CHANNEL_ID/NAME + DEVIN_CWD.
+// Formato channels.json: [{ "name": "devin", "cwd": "C:\\..." }, { "id": "123", "cwd": "..." }]
+function loadChannels() {
+  const f = path.join(root, 'channels.json');
+  if (fs.existsSync(f)) {
+    try {
+      const arr = JSON.parse(fs.readFileSync(f, 'utf8'));
+      if (Array.isArray(arr)) {
+        const list = arr
+          .filter((c) => c && (c.name || c.id))
+          .map((c) => ({ id: c.id || null, name: c.name || null, cwd: c.cwd || defaultCwd }));
+        if (list.length) return list;
+        console.warn('[config] channels.json vacío — usando canal único de .env');
+      }
+    } catch (e) {
+      console.error(`[config] channels.json inválido: ${e.message} — usando canal único de .env`);
+    }
+  }
+  return [
+    {
+      id: opt('DEVIN_CHANNEL_ID') || null,
+      name: opt('DEVIN_CHANNEL_NAME', 'devin'),
+      cwd: defaultCwd,
+    },
+  ];
+}
+
 export const config = {
   root,
   discordToken: req('DISCORD_BOT_TOKEN'),
   guildId: opt('DEVIN_GUILD_ID'),
-  channelId: opt('DEVIN_CHANNEL_ID'),
-  channelName: opt('DEVIN_CHANNEL_NAME', 'devin'),
+  channels: loadChannels(),
   allowedUserIds,
-  defaultCwd: opt('DEVIN_CWD', 'C:\\Desarrollo\\virtual-workspace'),
+  defaultCwd,
   devinExe:
     opt('DEVIN_EXE') ||
     'C:\\Users\\Carlos\\AppData\\Local\\devin\\cli\\bin\\devin.exe',

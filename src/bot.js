@@ -1,5 +1,6 @@
 // Bot de Discord -> `devin acp`.
-// - Canal lobby: cada mensaje de nivel superior crea un hilo = una sesion ACP.
+// - Canales vigilados (channels.json): cada mensaje de nivel superior crea
+//   un hilo = una sesion ACP en el cwd configurado para ese canal/proyecto.
 // - Dentro del hilo: los mensajes se envian como prompts; updates fluyen de vuelta.
 // - session/request_permission -> botones Aprobar/Rechazar en el hilo.
 import {
@@ -33,7 +34,8 @@ function log(...a) {
 export function createBotRuntime() {
   let agent = null;
   let client = null;
-  let lobbyChannelId = null;
+  // channelId -> { name, cwd } — cada canal vigilado es un proyecto distinto
+  const lobbyChannels = new Map();
 
   const sessions = new Map(); // threadId -> session
   const persisted = loadPersisted();
@@ -69,7 +71,7 @@ export function createBotRuntime() {
 
   // ---------- sesiones ----------
 
-  function getSession(thread) {
+  function getSession(thread, cwd) {
     let s = sessions.get(thread.id);
     if (s) return s;
     const p = persisted[thread.id];
@@ -77,7 +79,7 @@ export function createBotRuntime() {
       threadId: thread.id,
       thread,
       acpSessionId: p?.acpSessionId ?? null,
-      cwd: p?.cwd || config.defaultCwd,
+      cwd: p?.cwd || cwd || channelCwdFor(thread) || config.defaultCwd,
       modeId: p?.modeId ?? null,
       modelId: p?.modelId ?? null,
       modes: null,
@@ -89,6 +91,12 @@ export function createBotRuntime() {
     };
     sessions.set(thread.id, s);
     return s;
+  }
+
+  // cwd del proyecto asociado al canal padre del hilo (si está vigilado)
+  function channelCwdFor(thread) {
+    const parentId = thread?.parentId || thread?.parent?.id;
+    return parentId ? lobbyChannels.get(parentId)?.cwd : null;
   }
 
   function findSessionByAcp(acpSessionId) {
@@ -251,7 +259,7 @@ export function createBotRuntime() {
       await msg.reply(`No pude crear el hilo: ${e.message}`).catch(() => {});
       return;
     }
-    getSession(thread); // registra renderer/persistencia
+    getSession(thread, lobbyChannels.get(msg.channelId)?.cwd); // registra renderer/persistencia
     await enqueuePrompt(thread, msg);
   }
 
@@ -302,7 +310,7 @@ export function createBotRuntime() {
         '`!sessions [n]` — listar sesiones pasadas del agente',
         '`!resume <id>` — cargar una sesión pasada en este hilo',
         '',
-        'Cada mensaje nuevo en el canal lobby crea un **hilo = sesión Devin** independiente. `!help` también funciona aquí.',
+        'Cada mensaje nuevo en un canal vigilado crea un **hilo = sesión Devin** en el proyecto de ese canal. `!help` también funciona aquí.',
       ].join('\n'),
     ).catch(() => {});
   }
@@ -649,8 +657,8 @@ export function createBotRuntime() {
     const ch = msg.channel;
     if (!ch.isTextBased()) return;
 
-    const isLobby = ch.id === lobbyChannelId && !ch.isThread();
-    const isSessionThread = ch.isThread() && ch.parentId === lobbyChannelId;
+    const isLobby = !ch.isThread() && lobbyChannels.has(ch.id);
+    const isSessionThread = ch.isThread() && lobbyChannels.has(ch.parentId);
     if (!isLobby && !isSessionThread) return;
     if (!isAllowedUser(msg.author.id)) {
       log(`[discord] ignorado mensaje de usuario no autorizado dc:${msg.author.id}`);
@@ -666,27 +674,37 @@ export function createBotRuntime() {
 
   // ---------- arranque ----------
 
-  async function resolveLobbyChannel() {
-    if (config.channelId) {
-      const ch = await client.channels.fetch(config.channelId);
-      if (!ch || !ch.isTextBased()) throw new Error(`DEVIN_CHANNEL_ID ${config.channelId} no es un canal de texto válido`);
-      lobbyChannelId = ch.id;
-      log(`[discord] canal lobby fijado por config: #${ch.name} (${ch.id})`);
-      return;
-    }
+  async function resolveLobbyChannels() {
     let guild = config.guildId ? client.guilds.cache.get(config.guildId) : client.guilds.cache.first();
     if (!guild) throw new Error('El bot no está en ningún guild — invítalo primero.');
-    let ch = guild.channels.cache.find((c) => c.type === 0 && c.name === config.channelName);
-    if (!ch) {
-      ch = await guild.channels.create({
-        name: config.channelName,
-        topic: 'Devin CLI — cada mensaje crea un hilo con una sesión independiente. !help para comandos.',
-      });
-      log(`[discord] canal #${config.channelName} creado`);
+    for (const c of config.channels) {
+      try {
+        let ch = c.id ? await client.channels.fetch(c.id).catch(() => null) : null;
+        if (!ch && c.name) {
+          ch = guild.channels.cache.find((x) => x.type === 0 && x.name === c.name) || null;
+        }
+        if (!ch && c.name) {
+          try {
+            ch = await guild.channels.create({
+              name: c.name,
+              topic: 'Devin CLI — cada mensaje crea un hilo con una sesión independiente. !help para comandos.',
+            });
+            log(`[discord] canal #${c.name} creado`);
+          } catch (e) {
+            log(`[discord] no pude crear #${c.name}: ${e.message} — créalo a mano en Discord`);
+          }
+        }
+        if (!ch || !ch.isTextBased()) {
+          log(`[discord] ⚠️ canal ${c.name || c.id} no encontrado o no es de texto — ignorado`);
+          continue;
+        }
+        lobbyChannels.set(ch.id, { name: ch.name, cwd: c.cwd });
+        log(`[discord] canal #${ch.name} (${ch.id}) -> cwd ${c.cwd}`);
+      } catch (e) {
+        log(`[discord] error resolviendo canal ${c.name || c.id}: ${e.message}`);
+      }
     }
-    lobbyChannelId = ch.id;
-    log(`[discord] canal lobby: #${ch.name} (${ch.id}) en guild ${guild.name}`);
-    log(`[discord] fija DEVIN_CHANNEL_ID=${ch.id} en .env para no depender de la búsqueda`);
+    if (!lobbyChannels.size) throw new Error('Ningún canal de config.channels existe en el guild');
   }
 
   async function start() {
@@ -703,10 +721,10 @@ export function createBotRuntime() {
         console.warn('[discord] ⚠️ ALLOWED_USER_IDS vacío — NADIE podrá usar el bot (fail-closed)');
       }
       try {
-        await resolveLobbyChannel();
-        log('[discord] listo — esperando mensajes en el canal lobby');
+        await resolveLobbyChannels();
+        log(`[discord] listo — ${lobbyChannels.size} canal(es) vigilado(s)`);
       } catch (e) {
-        console.error('[discord] no se pudo resolver el canal lobby:', e.message);
+        console.error('[discord] no se pudieron resolver los canales:', e.message);
       }
     });
 
