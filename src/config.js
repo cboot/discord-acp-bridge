@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -59,9 +60,15 @@ function loadChannels() {
   ];
 }
 
+const discordToken = req('DISCORD_BOT_TOKEN');
+const derivedControlToken = crypto
+  .createHash('sha256')
+  .update(`devin-discord-task-control:${discordToken}`)
+  .digest('hex');
+
 export const config = {
   root,
-  discordToken: req('DISCORD_BOT_TOKEN'),
+  discordToken,
   guildId: opt('DEVIN_GUILD_ID'),
   channels: loadChannels(),
   allowedUserIds,
@@ -73,6 +80,10 @@ export const config = {
   editIntervalMs: Number(opt('EDIT_INTERVAL_MS', '1500')),
   statusIntervalMs: Number(opt('STATUS_INTERVAL_MS', '2000')),
   permissionTimeoutMs: Number(opt('PERMISSION_TIMEOUT_MS', String(60 * 60 * 1000))),
+  taskIntervalMs: Number(opt('TASK_INTERVAL_MS', '30000')),
+  taskMaxConcurrent: Number(opt('TASK_MAX_CONCURRENT', '2')),
+  taskControlPort: Number(opt('TASK_CONTROL_PORT', '39172')),
+  taskControlToken: opt('TASK_CONTROL_TOKEN') || derivedControlToken,
   maxImages: 4,
   maxImageBytes: 8 * 1024 * 1024,
 };

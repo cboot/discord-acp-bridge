@@ -4,6 +4,9 @@
 //
 // INVARIANTE: nunca se descarta texto del agente. `pendingText`/`curSeg` solo
 // se consumen tras una escritura confirmada en Discord; los fallos reintentan.
+import { AttachmentBuilder } from 'discord.js';
+import fs from 'node:fs';
+import path from 'node:path';
 import { config } from './config.js';
 
 const MAX_MSG = 1900;
@@ -37,6 +40,93 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+const MUTATING_KINDS = new Set(['edit', 'delete', 'move']);
+const WRITE_TITLE_RE = /\b(?:wrote|edited|created|deleted|moved|renamed|updated|saved|applied|patched)\s+[`'"]?([^\s`'"]+)/i;
+
+function pathLooksFile(p) {
+  return typeof p === 'string' && p.length > 1 && !/^https?:\/\//i.test(p) &&
+    (p.includes('/') || p.includes('\\') || /\.[A-Za-z0-9]{1,8}$/.test(p));
+}
+function addPath(set, p) {
+  if (pathLooksFile(p)) set.add(p);
+}
+function pathsFromRawInput(raw, set) {
+  if (raw == null) return;
+  if (typeof raw === 'string') return addPath(set, raw);
+  if (Array.isArray(raw)) return raw.forEach((x) => pathsFromRawInput(x, set));
+  if (typeof raw !== 'object') return;
+  for (const key of ['path', 'file_path', 'filePath', 'file', 'filename', 'target_file', 'targetPath', 'notebook_path']) {
+    pathsFromRawInput(raw[key], set);
+  }
+}
+function extractToolPaths(u) {
+  const paths = new Set();
+  let hasDiff = false;
+  for (const loc of u.locations || []) addPath(paths, loc?.path);
+  for (const c of u.content || []) {
+    if (c?.type === 'diff') {
+      hasDiff = true;
+      addPath(paths, c.path);
+      addPath(paths, c.uri);
+    }
+  }
+  pathsFromRawInput(u.rawInput, paths);
+  if (!paths.size) {
+    const m = WRITE_TITLE_RE.exec(u.title || '');
+    if (m) addPath(paths, m[1]);
+  }
+  return { paths, hasDiff };
+}
+function relPath(cwd, p) {
+  if (!cwd) return p;
+  const norm = (s) => String(s).replace(/\\/g, '/').replace(/\/+$/, '');
+  const c = norm(cwd).toLowerCase();
+  const f = norm(p);
+  return f.toLowerCase().startsWith(c + '/') ? f.slice(c.length + 1) : p;
+}
+
+const IMAGE_MIME_EXT = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/jpg': 'jpg',
+  'image/gif': 'gif',
+  'image/webp': 'webp',
+  'image/svg+xml': 'svg',
+  'image/bmp': 'bmp',
+  'image/tiff': 'tiff',
+  'image/x-icon': 'ico',
+};
+const IMAGE_FILE_RE = /\.(png|jpe?g|gif|webp|bmp|avif)$/i;
+
+function imageFromContent(c) {
+  if (c?.type === 'image' && typeof c.data === 'string' && c.data) {
+    return { data: c.data, mimeType: c.mimeType || 'image/png', uri: c.uri || null };
+  }
+  if (c?.type === 'resource') {
+    const r = c.resource;
+    if (r && typeof r.blob === 'string' && r.blob && String(r.mimeType || '').startsWith('image/')) {
+      return { data: r.blob, mimeType: r.mimeType, uri: r.uri || null };
+    }
+  }
+  return null;
+}
+
+async function imageAttachmentsFor(files, limit = 5) {
+  const attachments = [];
+  for (const f of files) {
+    if (attachments.length >= limit) break;
+    const abs = f.abs || f.path;
+    if (!abs || !IMAGE_FILE_RE.test(abs)) continue;
+    try {
+      const st = await fs.promises.stat(abs);
+      if (!st.isFile() || !st.size || st.size > config.maxImageBytes) continue;
+      const buf = await fs.promises.readFile(abs);
+      attachments.push(new AttachmentBuilder(buf, { name: path.basename(abs) }));
+    } catch {}
+  }
+  return attachments;
+}
+
 export class ThreadRenderer {
   constructor(channel) {
     this.channel = channel;
@@ -59,6 +149,11 @@ export class ThreadRenderer {
     this.statusDirty = false;
 
     this.toolCalls = new Map(); // toolCallId -> {title, kind, status}
+    this.turnFileTools = new Map(); // toolCallId -> {kind,status,title,paths:Set}
+    this.turnReadImages = new Map(); // toolCallId -> {status,paths:Set}
+    this.wantImages = false;
+    this.imageQueue = Promise.resolve();
+    this.imageSeq = 0;
     this.plan = null; // {done, total}
     this.modeId = null;
     this.modelId = null;
@@ -81,6 +176,7 @@ export class ThreadRenderer {
       case 'agent_message_chunk': {
         const c = update.content;
         if (c?.type === 'text' && c.text) this.appendText(c.text);
+        else if (c) this.#queueImage(c);
         break;
       }
       case 'tool_call':
@@ -118,7 +214,83 @@ export class ThreadRenderer {
       const oldest = this.toolCalls.keys().next().value;
       this.toolCalls.delete(oldest);
     }
+    this.#noteTurnFileTool(u, next);
+    this.#noteReadImageTool(u, next);
     this.scheduleStatus();
+  }
+
+  #noteTurnFileTool(u, next) {
+    const id = u.toolCallId;
+    if (!id) return;
+    const { paths, hasDiff } = extractToolPaths(u);
+    const kind = next.kind || 'other';
+    const title = next.title || u.title || '(tool)';
+    const mutating = MUTATING_KINDS.has(kind) || hasDiff || WRITE_TITLE_RE.test(title);
+    if (!mutating) return;
+    const prev = this.turnFileTools.get(id) || { paths: new Set() };
+    for (const p of paths) prev.paths.add(p);
+    prev.kind = kind;
+    prev.status = next.status || prev.status || 'pending';
+    prev.title = title;
+    this.turnFileTools.delete(id);
+    this.turnFileTools.set(id, prev);
+    if (this.turnFileTools.size > 300) {
+      const oldest = this.turnFileTools.keys().next().value;
+      this.turnFileTools.delete(oldest);
+    }
+  }
+
+  #noteReadImageTool(u, next) {
+    const id = u.toolCallId;
+    if (!id || (next.kind || 'other') !== 'read') return;
+    let hasImageContent = false;
+    for (const item of u.content || []) {
+      const inner = item?.type === 'content' ? item.content : null;
+      if (inner && imageFromContent(inner)) {
+        hasImageContent = true;
+        if (this.wantImages) this.#queueImage(inner);
+      }
+    }
+    const { paths } = extractToolPaths(u);
+    const prev = this.turnReadImages.get(id) || { paths: new Set() };
+    for (const p of paths) if (IMAGE_FILE_RE.test(p)) prev.paths.add(p);
+    prev.status = next.status || prev.status || 'pending';
+    prev.hasImageContent = prev.hasImageContent || hasImageContent;
+    this.turnReadImages.delete(id);
+    this.turnReadImages.set(id, prev);
+    if (this.turnReadImages.size > 100) {
+      const oldest = this.turnReadImages.keys().next().value;
+      this.turnReadImages.delete(oldest);
+    }
+  }
+
+  #queueImage(c) {
+    const img = imageFromContent(c);
+    if (!img) return;
+    this.imageQueue = this.imageQueue.then(() => this.#sendImage(img));
+  }
+
+  async #sendImage(img) {
+    try {
+      await this.flush();
+      while (this.flushing) await sleep(10);
+      this.#sealLiveSegment();
+      let data = String(img.data || '');
+      if (data.startsWith('data:')) data = data.slice(data.indexOf(',') + 1);
+      const buf = Buffer.from(data, 'base64');
+      if (!buf.length) throw new Error('imagen vacía');
+      if (buf.length > config.maxImageBytes) {
+        throw new Error(`imagen > ${Math.round(config.maxImageBytes / 1024 / 1024)} MB`);
+      }
+      const mime = String(img.mimeType || 'image/png').toLowerCase();
+      const ext = IMAGE_MIME_EXT[mime] || mime.split('/')[1]?.replace(/[^a-z0-9]/g, '') || 'png';
+      const name = `devin-image-${Date.now()}-${++this.imageSeq}.${ext}`;
+      await this.channel.send({ files: [new AttachmentBuilder(buf, { name })] });
+    } catch (e) {
+      console.error('[renderer] error imagen:', e.message);
+      this.appendText(`\n[imagen omitida: ${clip(e.message, 120)}]`);
+      this.scheduleFlush();
+    }
   }
 
   onPlan(plan) {
@@ -290,6 +462,66 @@ export class ThreadRenderer {
     await this.system(`⚠️ ${text}`);
   }
 
+  drainTurnFiles(cwd) {
+    const out = new Map();
+    for (const t of this.turnFileTools.values()) {
+      if (t.status === 'failed' || !t.paths?.size) continue;
+      for (const p of t.paths) {
+        const rel = relPath(cwd, p);
+        const abs = path.isAbsolute(p) ? p : (cwd ? path.resolve(cwd, p) : p);
+        out.set(rel, { path: rel, abs, kind: t.kind, status: t.status });
+      }
+    }
+    this.turnFileTools.clear();
+    return [...out.values()];
+  }
+
+  async editedFilesSummary(cwd) {
+    const files = this.drainTurnFiles(cwd);
+    if (!files.length) return;
+    const lines = files.slice(0, 30).map((f) => `${KIND_EMOJI[f.kind] || '🛠️'} \`${clip(f.path, 160)}\``);
+    const more = files.length > 30 ? `\n… y ${files.length - 30} más` : '';
+    await this.system(`📄 ficheros tocados en este turno:\n${lines.join('\n')}${more}`);
+    await this.#sendEditedImages(files);
+  }
+
+  drainReadImages(cwd) {
+    const out = new Map();
+    for (const t of this.turnReadImages.values()) {
+      if (t.status === 'failed' || t.hasImageContent || !t.paths?.size) continue;
+      for (const p of t.paths) {
+        const abs = path.isAbsolute(p) ? p : (cwd ? path.resolve(cwd, p) : p);
+        out.set(abs, { abs, path: relPath(cwd, p) });
+      }
+    }
+    this.turnReadImages.clear();
+    return [...out.values()];
+  }
+
+  async sendReadImages(cwd) {
+    const files = this.drainReadImages(cwd);
+    const want = this.wantImages;
+    this.wantImages = false;
+    if (!want || !files.length) return;
+    const attachments = await imageAttachmentsFor(files);
+    if (!attachments.length) return;
+    try {
+      await this.channel.send({ files: attachments });
+    } catch (e) {
+      console.error('[renderer] error enviando imágenes leídas:', e.message);
+    }
+  }
+
+  async #sendEditedImages(files) {
+    const attachments = await imageAttachmentsFor(files);
+    if (!attachments.length) return;
+    try {
+      await this.channel.send({ files: attachments });
+    } catch (e) {
+      console.error('[renderer] error enviando imágenes editadas:', e.message);
+    }
+  }
+
   async endTurn(stopReason) {
     this.turnActive = false;
     // Gracia para recoger chunks tardíos del agente antes del flush final:
@@ -302,6 +534,7 @@ export class ThreadRenderer {
     }
     await this.flush();
     await this.flushStatus();
+    await this.imageQueue;
     if (stopReason && stopReason !== 'end_turn' && stopReason !== 'cancelled') {
       await this.system(`⏹️ turno terminado: \`${stopReason}\``);
     }
@@ -312,10 +545,16 @@ export class ThreadRenderer {
   // (liveContent/liveMsg sobreviven entre turnos y llegan a 1900 chars,
   // lo que hacía que el principio de cada respuesta quedara "escondido"
   // dentro del mensaje del turno previo).
-  sealSegment() {
+  #sealLiveSegment() {
     this.liveMsg = null;
     this.liveContent = '';
     this.liveLen = 0;
+  }
+
+  sealSegment() {
+    this.#sealLiveSegment();
+    this.turnFileTools.clear();
+    this.turnReadImages.clear();
   }
 
   beginSuppress() {

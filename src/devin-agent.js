@@ -9,6 +9,7 @@ const CLIENT_INFO = { name: 'devin-discord', title: 'Devin Discord', version: '0
 export class DevinAgent {
   #child = null;
   #conn = null;
+  #init = null;
   #starting = null;
   #handlers;
 
@@ -33,6 +34,10 @@ export class DevinAgent {
     return !!this.#child && this.#child.exitCode === null && !!this.#conn;
   }
 
+  get midTurnPrompts() {
+    return this.#init?.agentCapabilities?._meta?.['cognition.ai/midTurnPrompts'] === true;
+  }
+
   async ensure() {
     if (this.running) return this.#conn;
     if (!this.#starting) {
@@ -41,6 +46,7 @@ export class DevinAgent {
           console.error('[devin] fallo al arrancar agente ACP:', e?.message || e);
           this.#child?.kill();
           this.#conn = null;
+          this.#init = null;
           throw e;
         })
         .finally(() => {
@@ -61,6 +67,7 @@ export class DevinAgent {
     child.on('exit', (code, signal) => {
       console.log(`[devin] proceso acp terminado (code=${code} signal=${signal})`);
       this.#conn = null;
+      this.#init = null;
       this.#handlers.onExit?.(code, signal);
     });
 
@@ -78,6 +85,7 @@ export class DevinAgent {
     console.log(
       `[devin] ACP inicializado (protocol v${init.protocolVersion}, agent=${init.agentInfo?.name ?? '?'})`,
     );
+    this.#init = init;
     return conn;
   }
 
@@ -116,9 +124,15 @@ export class DevinAgent {
     return conn.unstable_setSessionModel({ sessionId, modelId });
   }
 
+  async setConfigOption(sessionId, configId, value) {
+    const conn = await this.ensure();
+    return conn.unstable_setSessionConfigOption({ sessionId, configId, value });
+  }
+
   kill() {
     this.#child?.kill();
     this.#child = null;
     this.#conn = null;
+    this.#init = null;
   }
 }

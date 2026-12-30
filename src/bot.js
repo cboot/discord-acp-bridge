@@ -7,6 +7,7 @@ import {
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
+  ChannelType,
   Client,
   Events,
   GatewayIntentBits,
@@ -14,8 +15,12 @@ import {
 } from 'discord.js';
 import fs from 'node:fs';
 import path from 'node:path';
+import sharp from 'sharp';
 import { config, isAllowedUser } from './config.js';
 import { ThreadRenderer } from './thread-renderer.js';
+import { TaskScheduler } from './task-scheduler.js';
+import { parseTaskAddArgs, scheduleFromTaskOptions } from './task-command-utils.js';
+import { startTaskControlServer } from './task-control.js';
 
 const EPHEMERAL = MessageFlags.Ephemeral;
 const PERM_ID_RE = /^dvp:([A-Za-z0-9]+):(\d+)$/;
@@ -31,13 +36,45 @@ function log(...a) {
   console.log(new Date().toISOString().slice(11, 19), ...a);
 }
 
+const IMAGE_PROMPT_RE = /\b(?:mu[ée]stra\w*|ens[ée]ña\w*|show\w*|display\w*|ver)\b[\s\S]{0,120}?\b(?:imagen|image|img|sprite|foto|captura|screenshot)\b/i;
+
+function blocksAskForImages(blocks) {
+  const text = (blocks || []).map((b) => (b?.type === 'text' ? b.text : '')).join('\n');
+  return IMAGE_PROMPT_RE.test(text);
+}
+
+const MODEL_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp']);
+
+function normalizeMime(mime) {
+  return String(mime || '').split(';')[0].trim().toLowerCase();
+}
+
+async function imageBlockForModel(buf, mime) {
+  mime = normalizeMime(mime);
+  if (MODEL_IMAGE_MIMES.has(mime)) {
+    return {
+      type: 'image',
+      data: buf.toString('base64'),
+      mimeType: mime === 'image/jpg' ? 'image/jpeg' : mime,
+    };
+  }
+  const converted = await sharp(buf)
+    .resize({ width: 2048, height: 2048, fit: 'inside', withoutEnlargement: true })
+    .webp({ quality: 88 })
+    .toBuffer();
+  return { type: 'image', data: converted.toString('base64'), mimeType: 'image/webp' };
+}
+
 export function createBotRuntime() {
   let agent = null;
   let client = null;
+  let scheduler = null;
+  let taskControlServer = null;
   // channelId -> { name, cwd } — cada canal vigilado es un proyecto distinto
   const lobbyChannels = new Map();
 
   const sessions = new Map(); // threadId -> session
+  const taskThreadLocks = new Map();
   const persisted = loadPersisted();
   const permissions = new Map(); // key -> pending permission
   let permSeq = 0;
@@ -45,15 +82,14 @@ export function createBotRuntime() {
   // ---------- persistencia threadId -> sesion ACP ----------
 
   function persistFile() {
-    const out = {};
     for (const [tid, s] of sessions) {
       if (s.acpSessionId) {
-        out[tid] = { acpSessionId: s.acpSessionId, cwd: s.cwd, modeId: s.modeId, modelId: s.modelId };
+        persisted[tid] = { acpSessionId: s.acpSessionId, cwd: s.cwd, modeId: s.modeId, modelId: s.modelId };
       }
     }
     try {
       fs.mkdirSync(config.dataDir, { recursive: true });
-      fs.writeFileSync(path.join(config.dataDir, 'threads.json'), JSON.stringify(out, null, 2));
+      fs.writeFileSync(path.join(config.dataDir, 'threads.json'), JSON.stringify(persisted, null, 2));
     } catch (e) {
       console.error('[persist] write fallo:', e.message);
     }
@@ -82,11 +118,16 @@ export function createBotRuntime() {
       cwd: p?.cwd || cwd || channelCwdFor(thread) || config.defaultCwd,
       modeId: p?.modeId ?? null,
       modelId: p?.modelId ?? null,
+      configOptions: null,
+      modelConfigId: null,
       modes: null,
       models: null,
       busy: false,
+      activePrompts: 0,
+      sessionReady: null,
       needsLoad: !!p?.acpSessionId,
       queue: [],
+      ackReaction: null,
       renderer: new ThreadRenderer(thread),
     };
     sessions.set(thread.id, s);
@@ -104,6 +145,34 @@ export function createBotRuntime() {
     return null;
   }
 
+  function configOptionFor(configOptions, category) {
+    return (configOptions || []).find((o) => o?.category === category || o?.id === category) || null;
+  }
+
+  function flattenConfigSelectOptions(opt) {
+    const out = [];
+    for (const o of opt?.options || []) {
+      if (Array.isArray(o?.options)) out.push(...o.options);
+      else if (o?.value) out.push(o);
+    }
+    return out;
+  }
+
+  function applyConfigOptions(s, configOptions) {
+    if (!Array.isArray(configOptions)) return;
+    s.configOptions = configOptions;
+    const modelOpt = configOptionFor(configOptions, 'model');
+    if (modelOpt) {
+      s.modelConfigId = modelOpt.id || 'model';
+      if (modelOpt.currentValue) s.modelId = modelOpt.currentValue;
+      s.models = flattenConfigSelectOptions(modelOpt).map((o) => ({
+        modelId: o.value,
+        name: o.name || o.value,
+        description: o.description || null,
+      }));
+    }
+  }
+
   function applySessionMeta(s, res) {
     if (res?.modes) {
       s.modes = res.modes.availableModes || null;
@@ -113,45 +182,53 @@ export function createBotRuntime() {
       s.models = res.models.availableModels || null;
       if (res.models.currentModelId) s.modelId = res.models.currentModelId;
     }
+    applyConfigOptions(s, res?.configOptions);
     s.renderer.setModeModel(s.modeId, s.modelId);
   }
 
-  async function ensureAcpSession(s) {
-    if (s.acpSessionId && !s.needsLoad) return s.acpSessionId;
-    await agent.ensure();
+  function ensureAcpSession(s) {
+    if (s.acpSessionId && !s.needsLoad) return Promise.resolve(s.acpSessionId);
+    if (!s.sessionReady) {
+      s.sessionReady = (async () => {
+        await agent.ensure();
 
-    if (s.acpSessionId && s.needsLoad) {
-      // El proceso agente se reinició: intentar restaurar la sesion persistida.
-      // session/load re-emite el historial por session/update -> lo suprimimos.
-      s.renderer.beginSuppress();
-      try {
-        const res = await agent.loadSession(s.acpSessionId, s.cwd);
-        const suppressed = await s.renderer.endSuppressWhenQuiet();
+        if (s.acpSessionId && s.needsLoad) {
+          // El proceso agente se reinició: intentar restaurar la sesion persistida.
+          // session/load re-emite el historial por session/update -> lo suprimimos.
+          s.renderer.beginSuppress();
+          try {
+            const res = await agent.loadSession(s.acpSessionId, s.cwd);
+            const suppressed = await s.renderer.endSuppressWhenQuiet();
+            s.needsLoad = false;
+            applySessionMeta(s, res);
+            log(`[session] reanudada ${s.acpSessionId} en thread ${s.threadId}`);
+            await s.renderer.system(
+              `↩️ sesión reanudada (\`${short(s.acpSessionId)}\`, ${suppressed} updates de historial omitidos)`,
+            );
+            persistFile();
+            return s.acpSessionId;
+          } catch (e) {
+            s.renderer.endSuppress();
+            log(`[session] loadSession ${s.acpSessionId} fallo: ${e?.message || e}`);
+            s.acpSessionId = null;
+          }
+        }
+
+        const res = await agent.newSession(s.cwd);
+        s.acpSessionId = res.sessionId;
         s.needsLoad = false;
         applySessionMeta(s, res);
-        log(`[session] reanudada ${s.acpSessionId} en thread ${s.threadId}`);
-        await s.renderer.system(
-          `↩️ sesión reanudada (\`${short(s.acpSessionId)}\`, ${suppressed} updates de historial omitidos)`,
-        );
         persistFile();
+        log(`[session] nueva ${res.sessionId} en thread ${s.threadId} (cwd=${s.cwd})`);
+        await s.renderer.system(
+          `⚡ sesión \`${short(res.sessionId)}\` · cwd \`${s.cwd}\`${s.modeId ? ` · mode \`${s.modeId}\`` : ''}`,
+        );
         return s.acpSessionId;
-      } catch (e) {
-        s.renderer.endSuppress();
-        log(`[session] loadSession ${s.acpSessionId} fallo: ${e?.message || e}`);
-        s.acpSessionId = null;
-      }
+      })().finally(() => {
+        s.sessionReady = null;
+      });
     }
-
-    const res = await agent.newSession(s.cwd);
-    s.acpSessionId = res.sessionId;
-    s.needsLoad = false;
-    applySessionMeta(s, res);
-    persistFile();
-    log(`[session] nueva ${res.sessionId} en thread ${s.threadId} (cwd=${s.cwd})`);
-    await s.renderer.system(
-      `⚡ sesión \`${short(res.sessionId)}\` · cwd \`${s.cwd}\`${s.modeId ? ` · mode \`${s.modeId}\`` : ''}`,
-    );
-    return s.acpSessionId;
+    return s.sessionReady;
   }
 
   // ---------- prompts ----------
@@ -175,14 +252,21 @@ export function createBotRuntime() {
         const isText =
           att.contentType?.startsWith('text/') ||
           /\.(txt|md|markdown|log|csv|json|ya?ml|ini|cfg|env|js|ts|py|php|html?|css|sh|bat)$/i.test(name);
+        let handledImage = false;
         if (isImage) {
-          imageBlocks.push({ type: 'image', data: buf.toString('base64'), mimeType: att.contentType });
-        } else if (isText && buf.length < 200 * 1024) {
+          try {
+            imageBlocks.push(await imageBlockForModel(buf, att.contentType));
+            handledImage = true;
+          } catch (e) {
+            log(`[attach] ${att.name}: conversión de imagen falló (${e.message}); se guarda como fichero`);
+          }
+        }
+        if (!handledImage && isText && buf.length < 200 * 1024) {
           // Adjuntos de texto (p.ej. mensaje largo convertido a .txt por Discord):
           // ir directo al prompt en vez de obligar al agente a leer el fichero.
           const body = buf.toString('utf8').slice(0, 100 * 1024);
           textParts.push(`[contenido de ${name}]:\n${body}`);
-        } else if (saved < 5) {
+        } else if (!handledImage && saved < 5) {
           fs.mkdirSync(inboxDir, { recursive: true });
           const safe = String(att.name || 'file').replace(/[^\w.\- ()\[\]]/g, '_');
           const dest = path.join(inboxDir, `${Date.now()}-${safe}`);
@@ -202,26 +286,53 @@ export function createBotRuntime() {
     return blocks;
   }
 
-  async function runPrompt(s, blocks) {
+  async function trackPrompt(s, blocks, { midTurn = false } = {}) {
+    s.activePrompts++;
     s.busy = true;
-    s.renderer.turnActive = true;
-    s.renderer.sealSegment();
+    if (blocksAskForImages(blocks)) s.renderer.wantImages = true;
+    if (!midTurn) {
+      s.renderer.turnActive = true;
+      s.renderer.sealSegment();
+    }
+    let stopReason;
+    let promptError = null;
     try {
       const sessionId = await ensureAcpSession(s);
-      log(`[prompt] ${s.threadId} -> ${sessionId} (${blocks.length} bloques)`);
+      log(`[prompt] ${s.threadId} -> ${sessionId} (${blocks.length} bloques${midTurn ? ', mid-turn' : ''})`);
       const res = await agent.prompt(sessionId, blocks);
-      log(`[prompt] ${sessionId} fin: ${res?.stopReason}`);
-      await s.renderer.endTurn(res?.stopReason);
+      stopReason = res?.stopReason;
+      log(`[prompt] ${sessionId} fin: ${res?.stopReason}${midTurn ? ' (mid-turn)' : ''}`);
     } catch (e) {
-      const msg = e?.message || String(e);
+      promptError = e?.message || String(e);
       log(`[prompt] error session=${s.acpSessionId}:`, e);
-      await s.renderer.error(`prompt falló: ${clip(msg, 400)}`);
-      if (/session|unknown|invalid|not found|load/i.test(msg)) s.needsLoad = true;
+      if (/session|unknown|invalid|not found|load/i.test(promptError)) s.needsLoad = true;
     } finally {
+      s.activePrompts--;
+      if (s.activePrompts === 0) {
+        await finishTurn(s, { stopReason, promptError });
+      } else if (promptError) {
+        await s.renderer.error(`prompt falló: ${clip(promptError, 400)}`);
+      }
+    }
+    return { stopReason, promptError, acpSessionId: s.acpSessionId };
+  }
+
+  async function finishTurn(s, { stopReason, promptError } = {}) {
+    await s.renderer.endTurn(stopReason);
+    if (promptError) await s.renderer.error(`prompt falló: ${clip(promptError, 400)}`);
+    const ack = s.ackReaction;
+    s.ackReaction = null;
+    if (ack) {
+      const reaction = await ack;
+      if (reaction && client?.user) await reaction.users.remove(client.user.id).catch(() => {});
+    }
+    await s.renderer.sendReadImages(s.cwd).catch(() => {});
+    await s.renderer.editedFilesSummary(s.cwd).catch(() => {});
+    const next = s.queue.shift();
+    if (next) {
+      void trackPrompt(s, next.blocks || next);
+    } else {
       s.busy = false;
-      s.renderer.turnActive = false;
-      const next = s.queue.shift();
-      if (next) void runPrompt(s, next);
     }
   }
 
@@ -232,12 +343,18 @@ export function createBotRuntime() {
       await msg.reply('No encontré contenido en el mensaje (texto, imagen o adjunto).').catch(() => {});
       return;
     }
-    if (s.busy) {
-      s.queue.push(blocks);
+    if (s.activePrompts > 0 && agent?.midTurnPrompts) {
+      void trackPrompt(s, blocks, { midTurn: true });
+      await msg.react('🧭').catch(() => {});
+      return;
+    }
+    if (s.busy || s.activePrompts > 0) {
+      s.queue.push({ blocks });
       await msg.react('⌛').catch(() => {});
       return;
     }
-    await runPrompt(s, blocks);
+    s.ackReaction = msg.react('👀').catch(() => null);
+    await trackPrompt(s, blocks);
   }
 
   // ---------- hilo nuevo desde el lobby ----------
@@ -263,9 +380,326 @@ export function createBotRuntime() {
     await enqueuePrompt(thread, msg);
   }
 
+  // ---------- tareas programadas ----------
+
+  function ensureScheduler() {
+    if (!scheduler) {
+      scheduler = new TaskScheduler({
+        file: path.join(config.dataDir, 'tasks.json'),
+        intervalMs: config.taskIntervalMs,
+        maxConcurrent: config.taskMaxConcurrent,
+        logger: (...a) => log(...a),
+        runner: (task, opts) => runScheduledTask(task, opts),
+      });
+    }
+    return scheduler;
+  }
+
+  function startTaskControl() {
+    if (taskControlServer) return taskControlServer;
+    taskControlServer = startTaskControlServer({
+      port: config.taskControlPort,
+      token: config.taskControlToken,
+      scheduler: ensureScheduler(),
+      listChannels: listWatchedChannels,
+      resolveChannel: resolveWatchedChannel,
+      logger: (...a) => log(...a),
+    });
+    return taskControlServer;
+  }
+
+  function defaultTaskChannelId(msg) {
+    if (lobbyChannels.has(msg.channelId)) return msg.channelId;
+    const parentId = msg.channel?.parentId;
+    if (msg.channel?.isThread?.() && lobbyChannels.has(parentId)) return parentId;
+    return null;
+  }
+
+  function listWatchedChannels() {
+    return [...lobbyChannels.entries()].map(([id, info]) => ({ id, name: info.name, cwd: info.cwd }));
+  }
+
+  function resolveWatchedChannel(ref) {
+    if (!ref) {
+      if (lobbyChannels.size === 1) {
+        const [id, info] = lobbyChannels.entries().next().value;
+        return { id, ...info };
+      }
+      throw new Error('falta channel');
+    }
+    const raw = String(ref).trim().replace(/^<#(\d+)>$/, '$1');
+    const q = raw.replace(/^#/, '').toLowerCase();
+    for (const [id, info] of lobbyChannels) {
+      if (id === raw || String(info.name || '').toLowerCase() === q) return { id, ...info };
+    }
+    throw new Error(`canal no vigilado o desconocido: \`${ref}\``);
+  }
+
+  function resolveTaskChannel(ref, msg) {
+    if (!ref) {
+      const id = defaultTaskChannelId(msg);
+      if (!id) throw new Error('no puedo inferir el canal; usa `--channel <nombre|id>`');
+      return { id, ...lobbyChannels.get(id) };
+    }
+    return resolveWatchedChannel(ref);
+  }
+
+  function fmtDate(iso) {
+    if (!iso) return '—';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso);
+    return d.toLocaleString('es-ES', {
+      hour12: false,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  }
+
+  function taskScheduleText(task) {
+    if (task.schedule.type === 'at') return `una vez: ${fmtDate(task.schedule.at)}`;
+    return `cron: \`${task.schedule.cron}\`${task.schedule.timezone ? ` (${task.schedule.timezone})` : ''}`;
+  }
+
+  function formatTaskLine(task) {
+    const state = task.runState === 'running' ? '🟢 ejecutando' : task.enabled ? 'activa' : 'pausada/completada';
+    const last = task.lastRunStatus ? ` · última: ${task.lastRunStatus}` : '';
+    return `\`${task.id}\` ${clip(task.title, 45)} — ${state} · próxima: ${fmtDate(task.nextRunAt)}${last}`;
+  }
+
+  async function cmdTask(msg, text) {
+    const sched = ensureScheduler();
+    const m = /^\s*(\S+)?(?:\s+([\s\S]*))?$/.exec(String(text || ''));
+    const sub = (m?.[1] || 'list').toLowerCase();
+    const rest = m?.[2] || '';
+
+    if (sub === 'help') return replyTaskHelp(msg);
+
+    if (sub === 'list') {
+      const tasks = sched.list();
+      const lines = tasks.slice(0, 20).map(formatTaskLine);
+      const more = tasks.length > 20 ? `\n… y ${tasks.length - 20} más` : '';
+      return msg.reply(`**Tareas programadas** (${tasks.length})\n${lines.join('\n') || '(ninguna)'}${more}\n\n\`!task help\` para sintaxis.`).catch(() => {});
+    }
+
+    if (sub === 'show') {
+      const task = sched.find(rest);
+      if (!task) return msg.reply('Tarea no encontrada (o coincide con varias).').catch(() => {});
+      return msg.reply(clip([
+        `**Tarea \`${task.id}\`** — ${task.title}`,
+        `estado: ${task.runState === 'running' ? 'ejecutando' : task.enabled ? 'activa' : 'pausada/completada'}`,
+        `canal: \`${task.channelName || task.channelId}\` · cwd: \`${task.cwd}\``,
+        task.threadName ? `hilo persistente: \`${task.threadName}\`` : '',
+        `mode: \`${task.mode || 'agente'}\`${task.model ? ` · model: \`${task.model}\`` : ''}`,
+        taskScheduleText(task),
+        `próxima: ${fmtDate(task.nextRunAt)} · última: ${fmtDate(task.lastRunAt)} · ejecuciones: ${task.runCount}`,
+        task.lastError ? `último error: ${clip(task.lastError, 300)}` : '',
+        '',
+        '```',
+        clip(task.prompt, 900),
+        '```',
+      ].filter(Boolean).join('\n'), 1900)).catch(() => {});
+    }
+
+    if (sub === 'add') {
+      try {
+        const { opts, prompt } = parseTaskAddArgs(rest);
+        const channel = resolveTaskChannel(opts.channel, msg);
+        const cwd = opts.cwd
+          ? (path.isAbsolute(opts.cwd) ? path.resolve(opts.cwd) : path.resolve(channel.cwd, opts.cwd))
+          : channel.cwd;
+        if (!fs.statSync(cwd).isDirectory()) throw new Error(`cwd no es un directorio: ${cwd}`);
+        const task = sched.add({
+          title: opts.title,
+          prompt,
+          channelId: channel.id,
+          channelName: channel.name,
+          cwd,
+          mode: opts.mode || 'smart',
+          model: opts.model || null,
+          threadName: opts.thread,
+          schedule: scheduleFromTaskOptions(opts),
+          createdBy: msg.author.id,
+        });
+        return msg.reply(`✅ tarea \`${task.id}\` creada · próxima: ${fmtDate(task.nextRunAt)}\n${taskScheduleText(task)}`).catch(() => {});
+      } catch (e) {
+        return msg.reply(`Error creando tarea: ${e.message}`).catch(() => {});
+      }
+    }
+
+    if (sub === 'run' || sub === 'retry') {
+      try {
+        const { task } = sched.runNow(rest);
+        await msg.reply(`▶️ ejecución manual de \`${task.id}\` iniciada; crearé un hilo en \`${task.channelName || task.channelId}\`.`).catch(() => {});
+        return;
+      } catch (e) {
+        return msg.reply(`Error: ${e.message}`).catch(() => {});
+      }
+    }
+
+    if (sub === 'pause' || sub === 'disable') {
+      const task = sched.pause(rest);
+      return msg.reply(task ? `⏸️ tarea \`${task.id}\` pausada.` : 'Tarea no encontrada.').catch(() => {});
+    }
+
+    if (sub === 'resume' || sub === 'enable') {
+      try {
+        const task = sched.resume(rest);
+        return msg.reply(task ? `▶️ tarea \`${task.id}\` activada · próxima: ${fmtDate(task.nextRunAt)}.` : 'Tarea no encontrada.').catch(() => {});
+      } catch (e) {
+        return msg.reply(`Error activando tarea: ${e.message}`).catch(() => {});
+      }
+    }
+
+    if (sub === 'remove' || sub === 'delete' || sub === 'rm') {
+      const task = sched.remove(rest);
+      return msg.reply(task ? `🗑️ tarea \`${task.id}\` eliminada.` : 'Tarea no encontrada.').catch(() => {});
+    }
+
+    return replyTaskHelp(msg);
+  }
+
+  async function replyTaskHelp(msg) {
+    await msg.reply([
+      '**Tareas programadas**',
+      '`!task list` — lista tareas',
+      '`!task show <id>` — detalle',
+      '`!task add --channel <canal> --in 10m -- <prompt>` — una vez',
+      '`!task add --channel <canal> --at "2026-12-29 09:00" -- <prompt>` — fecha exacta',
+      '`!task add --channel <canal> --cron "30 8 * * *" -- <prompt>` — recurrente',
+      '`!task run <id>` — ejecutar ahora',
+      '`!task pause <id>` / `!task resume <id>` — pausar/activar',
+      '`!task remove <id>` — eliminar',
+      '',
+      'Opciones de `add`: `--cwd`, `--mode` (por defecto `smart`), `--model`, `--title`, `--thread`, `--tz`.',
+      '`--thread "nombre"` reutiliza ese hilo exacto, creándolo si no existe.',
+      'Si el comando se usa dentro de un canal/hilo vigilado, `--channel` es opcional.',
+    ].join('\n')).catch(() => {});
+  }
+
+  async function withTaskThreadLock(key, fn) {
+    while (taskThreadLocks.has(key)) {
+      await taskThreadLocks.get(key).catch(() => {});
+    }
+    let release;
+    const lock = new Promise((resolve) => {
+      release = resolve;
+    });
+    taskThreadLocks.set(key, lock);
+    try {
+      return await fn();
+    } finally {
+      if (taskThreadLocks.get(key) === lock) taskThreadLocks.delete(key);
+      release();
+    }
+  }
+
+  function threadMatchesName(thread, wanted) {
+    return String(thread?.name || '').trim() === wanted;
+  }
+
+  function newestMatchingThread(threads, wanted) {
+    return [...(threads?.values?.() || [])]
+      .filter((thread) => threadMatchesName(thread, wanted))
+      .sort((a, b) => (b.createdTimestamp || 0) - (a.createdTimestamp || 0))[0] || null;
+  }
+
+  async function findPersistentTaskThread(channel, task, wanted) {
+    if (task.lastThreadId) {
+      const byId = await channel.threads.fetch(task.lastThreadId).catch(() => null);
+      if (threadMatchesName(byId, wanted)) return byId;
+    }
+    const active = await channel.threads.fetchActive().catch((e) => {
+      log(`[tasks] no se pudieron listar hilos activos de ${channel.id}: ${e.message}`);
+      return null;
+    });
+    const activeMatch = newestMatchingThread(active?.threads, wanted);
+    if (activeMatch) return activeMatch;
+    const archived = await channel.threads.fetchArchived({ type: 'public', limit: 100 }).catch((e) => {
+      log(`[tasks] no se pudieron listar hilos archivados de ${channel.id}: ${e.message}`);
+      return null;
+    });
+    return newestMatchingThread(archived?.threads, wanted);
+  }
+
+  async function createTaskThread(channel, name) {
+    return channel.threads.create({
+      name,
+      autoArchiveDuration: 10080,
+      type: ChannelType.PublicThread,
+    });
+  }
+
+  async function obtainTaskThread(channel, task) {
+    const persistentName = String(task.threadName || '').trim();
+    if (!persistentName) {
+      return { thread: await createTaskThread(channel, clip(`⏰ ${task.title || task.id}`, 95)), reused: false };
+    }
+    const key = `${channel.id}:${persistentName.toLowerCase()}`;
+    return withTaskThreadLock(key, async () => {
+      const existing = await findPersistentTaskThread(channel, task, persistentName);
+      if (!existing) return { thread: await createTaskThread(channel, persistentName), reused: false };
+      if (existing.locked) throw new Error(`el hilo persistente está bloqueado: ${persistentName}`);
+      if (existing.archived) {
+        try {
+          await existing.setArchived(false);
+        } catch (e) {
+          throw new Error(`no pude desarchivar el hilo persistente: ${e.message}`);
+        }
+      }
+      if (!existing.joined && existing.joinable) await existing.join().catch(() => {});
+      return { thread: existing, reused: true };
+    });
+  }
+
+  async function runScheduledTask(task, { manual = false } = {}) {
+    let channel = null;
+    let thread = null;
+    try {
+      channel = await client.channels.fetch(task.channelId).catch(() => null);
+      if (!channel?.isTextBased() || !channel.threads) throw new Error(`canal no disponible: ${task.channelId}`);
+      const info = lobbyChannels.get(channel.id) || {};
+      const cwd = task.cwd || info.cwd || config.defaultCwd;
+      const obtained = await obtainTaskThread(channel, task);
+      thread = obtained.thread;
+      const s = getSession(thread, cwd);
+      if (s.busy || s.activePrompts > 0) throw new Error('el hilo de la tarea tiene un turno en curso');
+      const header = [
+        `📅 **tarea programada \`${task.id}\`**${manual ? ' — ejecución manual' : ''}`,
+        `cwd: \`${cwd}\` · mode: \`${task.mode || 'agente'}\`${task.model ? ` · model: \`${task.model}\`` : ''}`,
+      ];
+      if (!obtained.reused) header.push('', task.prompt);
+      await thread.send(clip(header.join('\n'), 1900));
+
+      if (s.acpSessionId) await resetSession(s, cwd, 'nueva sesión para ejecución programada');
+      await ensureAcpSession(s);
+      if (task.mode) {
+        await agent.setMode(s.acpSessionId, task.mode);
+        s.modeId = task.mode;
+        s.renderer.setModeModel(s.modeId, s.modelId);
+      }
+      if (task.model) {
+        const resolved = resolveModel(s, task.model);
+        if (!resolved?.value) throw new Error(`modelo no encontrado o ambiguo: ${task.model}`);
+        await setSessionModel(s, resolved.value);
+      }
+      persistFile();
+
+      const promptText = `Ejecuta esta tarea programada titulada "${task.title}".\n\n${task.prompt}`;
+      return await trackPrompt(s, [{ type: 'text', text: promptText }]);
+    } catch (e) {
+      const note = `⚠️ tarea \`${task.id}\` falló al arrancar: ${clip(e?.message || e, 500)}`;
+      if (thread) await thread.send(note).catch(() => {});
+      else if (channel?.isTextBased()) await channel.send(note).catch(() => {});
+      throw e;
+    }
+  }
+
   // ---------- comandos ----------
 
-  const NEEDS_SESSION = new Set(['new', 'cancel', 'cwd', 'mode', 'model', 'resume']);
+  const NEEDS_SESSION = new Set(['new', 'cancel', 'cwd', 'mode', 'model', 'resume', 'queue']);
 
   async function handleCommand(msg, sess) {
     const argv = msg.content.trim().split(/\s+/);
@@ -273,11 +707,12 @@ export function createBotRuntime() {
     const args = argv.slice(1);
 
     if (cmd === 'help') return replyHelp(msg);
+    if (cmd === 'task' || cmd === 'tasks') return cmdTask(msg, msg.content.trim().slice(argv[0].length).trim());
     if (cmd === 'status') return cmdStatus(msg, sess);
     if (cmd === 'sessions') return cmdSessions(msg, args[0]);
     if (!NEEDS_SESSION.has(cmd)) return msg.reply('Comando desconocido — `!help`').catch(() => {});
     if (!sess) return msg.reply('Este comando solo funciona dentro de un hilo de sesión.').catch(() => {});
-    if (sess.busy && cmd !== 'cancel') {
+    if (sess.busy && cmd !== 'cancel' && cmd !== 'queue') {
       return msg.reply('⏳ Hay un turno en curso — usa `!cancel` primero.').catch(() => {});
     }
 
@@ -286,12 +721,14 @@ export function createBotRuntime() {
         return cmdNewSession(msg, sess);
       case 'cancel':
         return cmdCancel(msg, sess);
+      case 'queue':
+        return cmdQueue(msg, sess, args.join(' '));
       case 'cwd':
         return cmdCwd(msg, sess, args.join(' '));
       case 'mode':
         return cmdMode(msg, sess, args[0]);
       case 'model':
-        return cmdModel(msg, sess, args[0]);
+        return cmdModel(msg, sess, args.join(' '));
       case 'resume':
         return cmdResume(msg, sess, args[0]);
     }
@@ -303,13 +740,16 @@ export function createBotRuntime() {
         '**Comandos** (dentro de un hilo de sesión):',
         '`!new` — nueva sesión ACP en este hilo',
         '`!cancel` — cancela el turno en curso',
+        '`!queue <texto>` — envía el mensaje cuando termine el turno actual',
         '`!status` — estado de la sesión',
         '`!cwd <ruta>` — cambia el directorio de trabajo (reinicia la sesión)',
         '`!mode` / `!mode <id>` — ver o cambiar el modo del agente',
         '`!model` / `!model <id>` — ver o cambiar el modelo',
         '`!sessions [n]` — listar sesiones pasadas del agente',
         '`!resume <id>` — cargar una sesión pasada en este hilo',
+        '`!task help` — crear y gestionar tareas programadas',
         '',
+        'Mientras Devin trabaja, un mensaje normal se envía como guía al turno en curso (🧭). Usa `!queue` si quieres que espere al final.',
         'Cada mensaje nuevo en un canal vigilado crea un **hilo = sesión Devin** en el proyecto de ese canal. `!help` también funciona aquí.',
       ].join('\n'),
     ).catch(() => {});
@@ -317,8 +757,10 @@ export function createBotRuntime() {
 
   async function cmdStatus(msg, sess) {
     if (!sess) {
+      const enabledTasks = scheduler?.tasks?.filter((t) => t.enabled).length ?? 0;
+      const totalTasks = scheduler?.tasks?.length ?? 0;
       await msg.reply(
-        `🤖 agente ACP: ${agent?.running ? 'en marcha' : 'parado'} · sesiones activas: ${sessions.size}`,
+        `🤖 agente ACP: ${agent?.running ? 'en marcha' : 'parado'} · sesiones activas: ${sessions.size} · tareas: ${enabledTasks}/${totalTasks} activas`,
       ).catch(() => {});
       return;
     }
@@ -327,7 +769,7 @@ export function createBotRuntime() {
         `Sesión \`${short(sess.acpSessionId)}\``,
         `cwd: \`${sess.cwd}\``,
         `mode: \`${sess.modeId ?? '?'}\` · model: \`${sess.modelId ?? '?'}\``,
-        `estado: ${sess.busy ? '🟢 trabajando' : 'en espera'}${sess.queue.length ? ` · ${sess.queue.length} en cola` : ''}`,
+        `estado: ${sess.busy ? '🟢 trabajando' : 'en espera'}${sess.activePrompts > 1 ? ` · ${sess.activePrompts} prompts en vuelo` : ''}${sess.queue.length ? ` · ${sess.queue.length} en cola` : ''}`,
         sess.needsLoad ? '⚠️ necesita reanudar sesión al próximo mensaje' : '',
       ].filter(Boolean).join('\n'),
     ).catch(() => {});
@@ -364,6 +806,19 @@ export function createBotRuntime() {
     } catch (e) {
       await msg.reply(`Error: ${e.message}`).catch(() => {});
     }
+  }
+
+  async function cmdQueue(msg, sess, text) {
+    const body = text.trim();
+    if (!body) {
+      return msg.reply('Uso: `!queue <mensaje>` — lo envía cuando termine el turno actual.').catch(() => {});
+    }
+    if (!sess.busy && sess.activePrompts === 0) {
+      return msg.reply('No hay turno en curso — envía el mensaje como prompt normal.').catch(() => {});
+    }
+    sess.queue.push({ blocks: [{ type: 'text', text: body }] });
+    await msg.react('⌛').catch(() => {});
+    await msg.reply('📥 Encolado para después del turno actual.').catch(() => {});
   }
 
   async function cmdCwd(msg, sess, p) {
@@ -403,21 +858,69 @@ export function createBotRuntime() {
   }
 
   function formatModelList(sess) {
-    if (!sess.models?.length) return 'El agente no publica modelos para esta sesión.';
-    return sess.models
-      .map((m) => `${m.modelId === sess.modelId ? '★' : '·'} \`${m.modelId}\` — ${m.name || m.modelId}`)
-      .join('\n');
+    const models = sess.models || [];
+    if (!models.length) return 'El agente no publica modelos para esta sesión.';
+    const lines = models.map((m) => `${m.modelId === sess.modelId ? '★' : '·'} \`${m.modelId}\` — ${m.name || m.modelId}`);
+    const header = `**Modelos** (${models.length})`;
+    const footer = '\n\nUsa `!model <modelId>` para cambiar.';
+    let body = '';
+    let shown = 0;
+    for (const line of lines) {
+      if (body.length + line.length + 1 > 1700) break;
+      body += `${line}\n`;
+      shown++;
+    }
+    if (shown < lines.length) body += `… y ${lines.length - shown} más — filtra con \`!model <texto>\`\n`;
+    return `${header}\n${body}${footer}`;
+  }
+
+  function resolveModel(sess, arg) {
+    const q = String(arg || '').trim().toLowerCase();
+    const models = sess.models || [];
+    if (!q || !models.length) return null;
+    const exact = models.find((m) => String(m.modelId).toLowerCase() === q || String(m.name || '').toLowerCase() === q);
+    if (exact) return { value: exact.modelId };
+    const matches = models.filter((m) => String(m.modelId).toLowerCase().includes(q) || String(m.name || '').toLowerCase().includes(q));
+    if (matches.length === 1) return { value: matches[0].modelId };
+    if (matches.length > 1) return { matches: matches.slice(0, 8), total: matches.length };
+    return null;
+  }
+
+  async function setSessionModel(sess, value) {
+    const useConfig = sess.modelConfigId || sess.configOptions?.some((o) => o?.id === 'model' || o?.category === 'model');
+    if (useConfig) {
+      const res = await agent.setConfigOption(sess.acpSessionId, sess.modelConfigId || 'model', value);
+      applyConfigOptions(sess, res?.configOptions);
+      sess.modelId = configOptionFor(res?.configOptions, 'model')?.currentValue || value;
+    } else {
+      await agent.setModel(sess.acpSessionId, value);
+      sess.modelId = value;
+    }
+    sess.renderer.setModeModel(sess.modeId, sess.modelId);
+    persistFile();
+    return sess.modelId;
   }
 
   async function cmdModel(msg, sess, arg) {
     if (!sess.acpSessionId) return msg.reply('Primero manda un mensaje para crear la sesión.').catch(() => {});
-    if (!arg) return msg.reply(`**Modelos**\n${formatModelList(sess)}`).catch(() => {});
     try {
-      await agent.setModel(sess.acpSessionId, arg);
-      sess.modelId = arg;
-      sess.renderer.setModeModel(sess.modeId, arg);
-      persistFile();
-      await msg.reply(`🧠 modelo → \`${arg}\``).catch(() => {});
+      if (sess.needsLoad) await ensureAcpSession(sess);
+    } catch (e) {
+      return msg.reply(`Error reanudando sesión: ${e.message}`).catch(() => {});
+    }
+    if (!sess.models?.length) return msg.reply('El agente no publica modelos para esta sesión.').catch(() => {});
+    if (!arg) return msg.reply(formatModelList(sess)).catch(() => {});
+    const resolved = resolveModel(sess, arg);
+    if (resolved?.matches) {
+      const lines = resolved.matches.map((m) => `\`${m.modelId}\` — ${m.name || m.modelId}`).join('\n');
+      const more = resolved.total > resolved.matches.length ? `\n… y ${resolved.total - resolved.matches.length} más` : '';
+      return msg.reply(clip(`Coincidencias para \`${arg}\`:\n${lines}${more}\nUsa el \`modelId\` exacto.`, 1900)).catch(() => {});
+    }
+    const value = resolved?.value;
+    if (!value) return msg.reply(`No encontré \`${arg}\`. Usa \`!model\` para ver los ids.`).catch(() => {});
+    try {
+      await setSessionModel(sess, value);
+      await msg.reply(`🧠 modelo → \`${sess.modelId}\``).catch(() => {});
     } catch (e) {
       await msg.reply(`Error: ${e.message}`).catch(() => {});
     }
@@ -638,6 +1141,11 @@ export function createBotRuntime() {
       } catch {}
     }
     const sess = findSessionByAcp(params?.sessionId);
+    if (sess && params?.update?.sessionUpdate === 'config_option_update') {
+      applyConfigOptions(sess, params.update.configOptions);
+      sess.renderer.setModeModel(sess.modeId, sess.modelId);
+      persistFile();
+    }
     sess?.renderer.onUpdate(params?.update);
   }
 
@@ -722,6 +1230,8 @@ export function createBotRuntime() {
       }
       try {
         await resolveLobbyChannels();
+        ensureScheduler().start();
+        startTaskControl();
         log(`[discord] listo — ${lobbyChannels.size} canal(es) vigilado(s)`);
       } catch (e) {
         console.error('[discord] no se pudieron resolver los canales:', e.message);
@@ -749,6 +1259,14 @@ export function createBotRuntime() {
     onPermissionRequest,
     onAgentExit,
     start,
+    stop() {
+      scheduler?.stop();
+      taskControlServer?.close();
+      taskControlServer = null;
+    },
+    get scheduler() {
+      return scheduler;
+    },
     sessions,
   };
 }

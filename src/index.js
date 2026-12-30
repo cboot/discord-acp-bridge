@@ -35,6 +35,7 @@ void agent
   .catch((e) => console.error('[devin] agente no disponible:', e?.message || e));
 
 process.on('SIGINT', () => {
+  runtime.stop?.();
   agent.kill();
   process.exit(0);
 });
